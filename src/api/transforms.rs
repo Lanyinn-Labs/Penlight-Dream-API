@@ -3,11 +3,35 @@
 use crate::error::{AppError, AppResult};
 use serde_json::{json, Value};
 
-pub(super) fn find_entry<'a>(root: &'a Value, id_field: &str, id: i64, resource_name: &str) -> AppResult<&'a Value> {
+pub(super) trait EntryKey: std::fmt::Display {
+    fn matches(&self, value: &Value) -> bool;
+}
+
+impl EntryKey for i64 {
+    fn matches(&self, value: &Value) -> bool {
+        value.as_i64() == Some(*self)
+    }
+}
+
+impl EntryKey for String {
+    fn matches(&self, value: &Value) -> bool {
+        value.as_str() == Some(self.as_str())
+    }
+}
+
+pub(super) fn find_entry<'a, K: EntryKey>(root: &'a Value, id_field: &str, id: &K, resource_name: &str) -> AppResult<&'a Value> {
     root.get("entries")
         .and_then(Value::as_array)
-        .and_then(|entries| entries.iter().find(|entry| entry.get(id_field).and_then(Value::as_i64) == Some(id)))
-        .ok_or_else(|| AppError::not_found(format!("{resource_name} {id} not found")))
+        .and_then(|entries| entries.iter().find(|entry| entry.get(id_field).is_some_and(|v| id.matches(v))))
+        .ok_or_else(|| AppError::NotFound(format!("{resource_name} {id} not found")))
+}
+
+fn map_entries<'a>(root: &'a Value, map_name: &str) -> &'a [Value] {
+    root.get(map_name)
+        .and_then(|map| map.get("entries"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
 }
 
 /// Builds an entries-wrapped derived view while preserving source order.
@@ -20,9 +44,7 @@ pub(super) fn filtered_entries(root: &Value, predicate: impl Fn(&Value) -> bool)
     json!({ "entries": entries })
 }
 
-/// Converts a decoded protobuf map into the list form used by the public API.
-/// Map keys are retained as a field when the value does not already carry the
-/// identifier, which makes map-backed entries self-contained for clients.
+/// Flattens a decoded protobuf map into a list, optionally copying map keys under `key_name`.
 pub(super) fn flatten_map_values(root: &Value, key_name: Option<&str>, overwrite_key: bool) -> Value {
     let entries = root
         .get("entries")
@@ -56,34 +78,29 @@ pub(super) fn suite_map_values(root: &Value, map_name: &str, key_name: Option<&s
         .unwrap_or_else(|| json!({ "entries": [] }))
 }
 
-/// Flattens a map whose values are entries-wrapped lists. The map key is copied
-/// into each nested item when the item does not already contain the key field.
+/// Flattens a map whose values are `entries`-wrapped lists, inserting the map key
+/// under `key_name` when missing.
 pub(super) fn flatten_nested_map_values(root: &Value, map_name: &str, key_name: &str) -> Vec<Value> {
     let mut result = Vec::new();
-    let map_entries = root.get(map_name).and_then(|map| map.get("entries")).and_then(Value::as_array);
-
-    if let Some(map_entries) = map_entries {
-        for map_entry in map_entries {
-            let key = map_entry.get("key").cloned();
-            let values = map_entry
-                .get("value")
-                .and_then(|value| value.get("entries"))
-                .and_then(Value::as_array);
-
-            if let Some(values) = values {
-                for value in values {
-                    let mut value = value.clone();
-                    if value.get(key_name).is_none() {
-                        if let (Some(key), Some(object)) = (&key, value.as_object_mut()) {
-                            object.insert(key_name.to_string(), key.clone());
-                        }
-                    }
-                    result.push(value);
+    for map_entry in map_entries(root, map_name) {
+        let key = map_entry.get("key");
+        let Some(values) = map_entry
+            .get("value")
+            .and_then(|value| value.get("entries"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for value in values {
+            let mut value = value.clone();
+            if value.get(key_name).is_none() {
+                if let (Some(key), Some(object)) = (key, value.as_object_mut()) {
+                    object.insert(key_name.to_string(), key.clone());
                 }
             }
+            result.push(value);
         }
     }
-
     result
 }
 
@@ -96,10 +113,8 @@ pub(super) fn normalize_music_difficulty(raw: &str) -> Option<&'static str> {
         .find(|difficulty| raw.eq_ignore_ascii_case(difficulty))
 }
 
-/// Builds the single-song status response from the decoded suite snapshot.
-/// Missing rows mean that the configured user has not recorded a score for
-/// that song/difficulty; they are represented as an unplayed result rather
-/// than a 404 so callers can query arbitrary music IDs safely.
+/// Builds the single-song status response; unplayed combinations return a
+/// default `not_cleared` object rather than 404.
 pub(super) fn suite_music_status_value(root: &Value, music_id: i64, difficulty: &str) -> Value {
     let score = music_scores(root, music_id)
         .rev()
@@ -127,14 +142,9 @@ pub(super) fn suite_music_status_value(root: &Value, music_id: i64, difficulty: 
     })
 }
 
-/// Select scores by their explicit music ID, falling back to the enclosing
-/// map key, without cloning every score in the user's snapshot.
+/// Selects scores by `musicId`, falling back to the enclosing map key.
 pub(super) fn music_scores(root: &Value, music_id: i64) -> impl DoubleEndedIterator<Item = &Value> {
-    let maps = root
-        .get("userMusicScoreMap")
-        .and_then(|map| map.get("entries"))
-        .and_then(Value::as_array);
-    maps.into_iter().flatten().flat_map(move |map| {
+    map_entries(root, "userMusicScoreMap").iter().flat_map(move |map| {
         let key = map.get("key").and_then(Value::as_i64);
         map.get("value")
             .and_then(|value| value.get("entries"))
@@ -145,59 +155,56 @@ pub(super) fn music_scores(root: &Value, music_id: i64) -> impl DoubleEndedItera
     })
 }
 
-/// Joins character rank entries with the separate three-dimensional potential
-/// level map and character-mission-bonus map from the same suite snapshot.
+/// Joins character rank entries with potential level and mission bonus maps.
 pub(super) fn suite_character_rank_values(root: &Value) -> Value {
-    let potential_entries = root
-        .get("userCharacterPotentialLevelMap")
-        .and_then(|map| map.get("entries"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mission_bonus_entries = flatten_nested_map_values(root, "userCharacterMissionBonusMap", "characterId");
+    let potential_entries = map_entries(root, "userCharacterPotentialLevelMap");
+    let mission_bonus_entries = map_entries(root, "userCharacterMissionBonusMap");
 
-    let entries = root
-        .get("userCharacterRankMap")
-        .and_then(|map| map.get("entries"))
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
+    let entries: Vec<Value> = map_entries(root, "userCharacterRankMap")
+        .iter()
+        .filter_map(|entry| {
+            let key = entry.get("key")?;
+            let mut value = entry.get("value")?.clone();
+            let object = value.as_object_mut()?;
+            object.insert("characterId".to_string(), key.clone());
+
+            if let Some(potential) = potential_entries
                 .iter()
-                .filter_map(|entry| {
-                    let key = entry.get("key")?.clone();
-                    let mut value = entry.get("value")?.clone();
-                    let object = value.as_object_mut()?;
-                    object.insert("characterId".to_string(), key.clone());
+                .find(|e| e.get("key") == Some(key))
+                .and_then(|e| e.get("value"))
+            {
+                object.insert("potentialLevel".to_string(), potential.clone());
+            }
 
-                    if let Some(potential) = potential_entries
-                        .iter()
-                        .find(|entry| entry.get("key") == Some(&key))
-                        .and_then(|entry| entry.get("value"))
-                    {
-                        object.insert("potentialLevel".to_string(), potential.clone());
+            let mission_bonuses: Vec<Value> = mission_bonus_entries
+                .iter()
+                .filter(|e| e.get("key") == Some(key))
+                .filter_map(|e| e.get("value").and_then(|v| v.get("entries")).and_then(Value::as_array))
+                .flatten()
+                .map(|bonus| {
+                    let mut bonus = bonus.clone();
+                    if bonus.get("characterId").is_none() {
+                        if let Some(obj) = bonus.as_object_mut() {
+                            obj.insert("characterId".to_string(), key.clone());
+                        }
                     }
-
-                    let mission_bonuses: Vec<Value> = mission_bonus_entries
-                        .iter()
-                        .filter(|bonus| bonus.get("characterId") == Some(&key))
-                        .cloned()
-                        .collect();
-                    if !mission_bonuses.is_empty() {
-                        object.insert("characterMissionBonus".to_string(), Value::Array(mission_bonuses));
-                    }
-
-                    Some(value)
+                    bonus
                 })
-                .collect::<Vec<_>>()
+                .collect();
+            if !mission_bonuses.is_empty() {
+                object.insert("characterMissionBonus".to_string(), Value::Array(mission_bonuses));
+            }
+
+            Some(value)
         })
-        .unwrap_or_default();
+        .collect();
 
     json!({ "entries": entries })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{flatten_map_values, flatten_nested_map_values, suite_music_status_value};
+    use super::{flatten_map_values, flatten_nested_map_values, suite_character_rank_values, suite_music_status_value};
     use serde_json::json;
 
     #[test]
@@ -282,5 +289,33 @@ mod tests {
         let entries = flatten_nested_map_values(&root, "userMusicScoreMap", "musicId");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["musicId"], json!(456));
+    }
+
+    #[test]
+    fn character_ranks_join_potential_and_mission_bonuses() {
+        let root = json!({
+            "userCharacterRankMap": {
+                "entries": [
+                    {"key": 7, "value": {"rank": 40}},
+                    {"key": 8, "value": {"rank": 10}}
+                ]
+            },
+            "userCharacterPotentialLevelMap": {
+                "entries": [{"key": 7, "value": {"level": 5}}]
+            },
+            "userCharacterMissionBonusMap": {
+                "entries": [{"key": 7, "value": {"entries": [{"missionId": 3}]}}]
+            }
+        });
+
+        let result = suite_character_rank_values(&root);
+        let entries = result["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["characterId"], json!(7));
+        assert_eq!(entries[0]["potentialLevel"], json!({"level": 5}));
+        assert_eq!(entries[0]["characterMissionBonus"], json!([{"missionId": 3, "characterId": 7}]));
+        assert_eq!(entries[1]["characterId"], json!(8));
+        assert!(entries[1].get("potentialLevel").is_none());
+        assert!(entries[1].get("characterMissionBonus").is_none());
     }
 }

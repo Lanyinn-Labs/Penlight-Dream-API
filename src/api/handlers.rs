@@ -11,12 +11,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::{HeaderValue, CONTENT_TYPE};
 use axum::response::Response;
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::transforms::{
     filtered_entries, find_entry, flatten_map_values, flatten_nested_map_values, music_scores, normalize_music_difficulty,
-    suite_character_rank_values, suite_map_values, suite_music_status_value, MUSIC_DIFFICULTIES,
+    suite_character_rank_values, suite_map_values, suite_music_status_value, EntryKey, MUSIC_DIFFICULTIES,
 };
 use crate::api::models;
 use crate::api::SharedState;
@@ -58,8 +58,20 @@ fn jp_config(state: &SharedState) -> AppResult<&ServerConfig> {
     if state.config.server.enabled() {
         Ok(&state.config.server)
     } else {
-        Err(AppError::not_found("jp server is not configured"))
+        Err(AppError::NotFound("jp server is not configured".into()))
     }
+}
+
+fn require_positive_id(id: i64, field: &str) -> AppResult<()> {
+    if id < 1 {
+        return Err(AppError::BadRequest(format!("{field} must be >= 1")));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Entries<T> {
+    entries: Vec<T>,
 }
 
 // ============================================================================
@@ -75,17 +87,14 @@ fn json_response(body: impl Into<Bytes>) -> Response {
     response
 }
 
-/// Fetches a decoded protobuf response and returns its serialized JSON body
-/// through the cache, so cache hits are served without re-parsing. The `map`
-/// closure turns the decoded root into the response value. Concurrent cache
-/// misses coalesce onto a single upstream call per cache window.
-async fn cached_json(
+/// Fetches, decodes, maps, and caches a protobuf response as serialized JSON.
+async fn cached_json<R: Serialize>(
     state: &SharedState,
     key: &str,
     ttl_secs: u64,
     url: &str,
     schema: &Schema,
-    map: impl FnOnce(Value) -> AppResult<Value>,
+    map: impl FnOnce(Value) -> AppResult<R>,
 ) -> AppResult<Bytes> {
     if let Some(cached) = state.cache.get(key) {
         return Ok(cached);
@@ -94,37 +103,28 @@ async fn cached_json(
     state
         .coalescer
         .run(key, || async {
-            // A previous leader may have populated the cache between our
-            // initial lookup and joining this flight.
             if let Some(cached) = state.cache.get(key) {
                 return Ok(cached);
             }
             let buf = state.client.fetch(cfg, url).await?;
-            let root = decode(&buf, schema)?;
-            let value = map(root)?;
-            let body = Bytes::from(serde_json::to_vec(&value)?);
+            let root = decode(&buf, schema);
+            let mapped = map(root)?;
+            let body = Bytes::from(serde_json::to_vec(&mapped)?);
             state.cache.set(key, body.clone(), Duration::from_secs(ttl_secs));
             Ok(body)
         })
         .await
 }
 
-/// Passes a decoded response through unchanged.
-fn passthrough(root: Value) -> AppResult<Value> {
-    Ok(root)
-}
-
 /// Fetches a master endpoint and caches its decoded response.
 async fn master_response(state: &SharedState, key: &str, url: &str, schema: &Schema) -> AppResult<Response> {
-    let body = cached_json(state, key, state.config.cache_ttl_master_secs, url, schema, passthrough).await?;
+    let body = cached_json(state, key, state.config.cache_ttl_master_secs, url, schema, Ok).await?;
     Ok(json_response(body))
 }
 
-/// Returns a cached decoded master-list root. Detail and relationship handlers
-/// use the same cache key as their list endpoint, so adding derived views never
-/// creates an extra upstream request.
+/// Returns a cached decoded master-list root.
 async fn master_list_value(state: &SharedState, key: &str, url: &str, schema: &Schema) -> AppResult<Value> {
-    let body = cached_json(state, key, state.config.cache_ttl_master_secs, url, schema, passthrough).await?;
+    let body = cached_json(state, key, state.config.cache_ttl_master_secs, url, schema, Ok).await?;
     Ok(serde_json::from_slice(&body)?)
 }
 
@@ -138,22 +138,19 @@ async fn master_entry(
     id: i64,
     resource_name: &str,
 ) -> AppResult<Response> {
-    if id < 1 {
-        return Err(AppError::bad_request(format!("{id_field} must be >= 1")));
-    }
+    require_positive_id(id, id_field)?;
     let root = master_list_value(state, key, url, schema).await?;
-    let entry = find_entry(&root, id_field, id, resource_name)?;
+    let entry = find_entry(&root, id_field, &id, resource_name)?;
     Ok(json_response(entry.to_string()))
 }
 
 /// Fetches a user endpoint and caches its decoded response.
 async fn user_response(state: &SharedState, key: &str, url: &str, schema: &Schema) -> AppResult<Response> {
-    let body = cached_json(state, key, state.config.cache_ttl_user_secs, url, schema, passthrough).await?;
+    let body = cached_json(state, key, state.config.cache_ttl_user_secs, url, schema, Ok).await?;
     Ok(json_response(body))
 }
 
-/// Fetches the complete suite user snapshot once and lets multiple derived
-/// user endpoints share the same cached upstream response.
+/// Fetches and caches the suite user snapshot.
 async fn suite_user_value(state: &SharedState, key: &str) -> AppResult<Value> {
     let cfg = jp_config(state)?;
     let body = cached_json(
@@ -162,21 +159,36 @@ async fn suite_user_value(state: &SharedState, key: &str) -> AppResult<Value> {
         state.config.cache_ttl_user_secs,
         &state.client.suite_user_url(cfg),
         &SUITE_USER_RESPONSE_SCHEMA,
-        passthrough,
+        Ok,
     )
     .await?;
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// Fetches a map-shaped master endpoint and exposes its values as a list. The
-/// upstream map key is copied into the requested identifier field when the
-/// nested object does not contain one.
+/// Fetches a map-shaped master endpoint and flattens its entries into a list.
 async fn map_list_body(state: &SharedState, key: &str, url: &str, schema: &Schema, key_name: Option<&str>) -> AppResult<Bytes> {
-    let body = cached_json(state, key, state.config.cache_ttl_master_secs, url, schema, |root| {
+    cached_json(state, key, state.config.cache_ttl_master_secs, url, schema, |root| {
         Ok(flatten_map_values(&root, key_name, false))
     })
-    .await?;
-    Ok(body)
+    .await
+}
+
+trait MapId: EntryKey + Sized {
+    fn parse_id(raw: &str, field: &str) -> AppResult<Self>;
+}
+
+impl MapId for i64 {
+    fn parse_id(raw: &str, field: &str) -> AppResult<Self> {
+        let id = raw.parse::<i64>().map_err(|_| AppError::BadRequest(format!("invalid {field}")))?;
+        require_positive_id(id, field)?;
+        Ok(id)
+    }
+}
+
+impl MapId for String {
+    fn parse_id(raw: &str, _field: &str) -> AppResult<Self> {
+        Ok(raw.to_string())
+    }
 }
 
 macro_rules! master_handlers {
@@ -191,7 +203,6 @@ macro_rules! master_handlers {
     };
 }
 
-/// Declare both views together so they cannot disagree on decoding or cache keys.
 macro_rules! map_handlers {
     ($($(#[$meta:meta])* $name:ident, $detail:ident => ($key:literal, $url:ident, $schema:ident, $key_field:literal, $id_type:ty);)+) => {
         $(
@@ -205,18 +216,11 @@ macro_rules! map_handlers {
                 State(state): State<SharedState>,
                 Path((_server, id)): Path<(String, String)>,
             ) -> AppResult<Response> {
-                let id = id.parse::<$id_type>()
-                    .map_err(|_| AppError::bad_request(concat!("invalid ", $key_field)))?;
-                let identifier = json!(id);
-                if identifier.as_i64().is_some_and(|id| id < 1) {
-                    return Err(AppError::bad_request(concat!($key_field, " must be >= 1")));
-                }
+                let id = <$id_type>::parse_id(&id, $key_field)?;
                 let cfg = jp_config(&state)?;
                 let body = map_list_body(&state, $key, &state.client.$url(cfg), &$schema, Some($key_field)).await?;
                 let root: Value = serde_json::from_slice(&body)?;
-                let entry = root.get("entries").and_then(Value::as_array)
-                    .and_then(|entries| entries.iter().find(|entry| entry.get($key_field) == Some(&identifier)))
-                    .ok_or_else(|| AppError::not_found(format!("{} {} not found", $key, id)))?;
+                let entry = find_entry(&root, $key_field, &id, $key)?;
                 Ok(json_response(entry.to_string()))
             }
         )+
@@ -259,9 +263,7 @@ macro_rules! filtered_master_handlers {
                 State(state): State<SharedState>,
                 Path((_server, $id)): Path<(String, i64)>,
             ) -> AppResult<Response> {
-                if $id < 1 {
-                    return Err(AppError::bad_request(concat!($id_field, " must be >= 1")));
-                }
+                require_positive_id($id, $id_field)?;
                 let cfg = jp_config(&state)?;
                 let root = master_list_value(&state, $key, &state.client.$url(cfg), &$schema).await?;
                 Ok(json_response(filtered_entries(&root, |entry| {
@@ -276,8 +278,7 @@ macro_rules! filtered_master_handlers {
 // Server metadata
 // ============================================================================
 
-/// GET /servers — lists the configured server, omitting credentials and the
-/// player UID so the endpoint can stay unauthenticated.
+/// GET /servers — lists the configured server.
 pub async fn servers(State(state): State<SharedState>) -> Json<Value> {
     let cfg = &state.config.server;
     if !cfg.enabled() {
@@ -290,36 +291,26 @@ pub async fn servers(State(state): State<SharedState>) -> Json<Value> {
     })]))
 }
 
-/// GET /health — process health envelope plus live JP availability check,
-/// with the upstream probe cached for a short window.
+/// GET /health — process health and cached JP availability check.
 pub async fn health(State(state): State<SharedState>) -> Json<Value> {
     let cfg = &state.config.server;
-    let (available, client_version) = {
-        // Clone the snapshot out so the mutex guard is dropped before any
-        // `.await` below; a `MutexGuard` is not `Send`.
-        let snapshot = HEALTH_SNAPSHOT.get_or_init(|| Mutex::new(None)).lock().unwrap().clone();
-        match snapshot {
-            Some(s) if s.at.elapsed() < HEALTH_SNAPSHOT_TTL => (s.available, s.client_version),
-            _ => {
-                let available = if cfg.enabled() {
-                    state.client.check_health(cfg).await
-                } else {
-                    false
-                };
-                let client_version = if cfg.enabled() {
-                    state.client.client_version(cfg).await
-                } else {
-                    String::new()
-                };
-                if let Ok(mut guard) = HEALTH_SNAPSHOT.get_or_init(|| Mutex::new(None)).lock() {
-                    *guard = Some(HealthSnapshot {
-                        at: Instant::now(),
-                        available,
-                        client_version: client_version.clone(),
-                    });
-                }
-                (available, client_version)
-            }
+    let lock = HEALTH_SNAPSHOT.get_or_init(|| Mutex::new(None));
+    let snapshot = lock.lock().expect("health snapshot mutex poisoned").clone();
+    let (available, client_version) = match snapshot {
+        Some(s) if s.at.elapsed() < HEALTH_SNAPSHOT_TTL => (s.available, s.client_version),
+        _ => {
+            let (available, client_version) = if cfg.enabled() {
+                (state.client.check_health(cfg).await, state.client.client_version(cfg).await)
+            } else {
+                (false, String::new())
+            };
+            let mut guard = lock.lock().expect("health snapshot mutex poisoned");
+            *guard = Some(HealthSnapshot {
+                at: Instant::now(),
+                available,
+                client_version: client_version.clone(),
+            });
+            (available, client_version)
         }
     };
     let uptime = START_TIME.get_or_init(Instant::now).elapsed().as_secs();
@@ -355,7 +346,11 @@ async fn fetch_monthly_master_body(state: &SharedState) -> AppResult<Bytes> {
         state.config.cache_ttl_master_secs,
         &state.client.monthly_ranking_master_url(cfg),
         &MASTER_MONTHLY_RANKING_LIST_SCHEMA,
-        |root| Ok(json!({ "entries": serde_json::to_value(models::monthly_ranking_list(&root))? })),
+        |root| {
+            Ok(Entries {
+                entries: models::monthly_ranking_list(&root),
+            })
+        },
     )
     .await
 }
@@ -371,30 +366,17 @@ pub async fn monthly_ranking_info(
     State(state): State<SharedState>,
     Path((_server, monthly_id)): Path<(String, i64)>,
 ) -> AppResult<Response> {
-    if monthly_id < 1 {
-        return Err(AppError::bad_request("monthlyRankingId must be >= 1"));
-    }
+    require_positive_id(monthly_id, "monthlyRankingId")?;
     let body = fetch_monthly_master_body(&state).await?;
     let root: Value = serde_json::from_slice(&body)?;
-    let entry = root
-        .get("entries")
-        .and_then(Value::as_array)
-        .and_then(|entries| {
-            entries
-                .iter()
-                .find(|entry| entry.get("monthlyRankingId").and_then(Value::as_i64) == Some(monthly_id))
-        })
-        .cloned()
-        .ok_or_else(|| AppError::not_found(format!("monthly ranking {monthly_id} not found")))?;
+    let entry = find_entry(&root, "monthlyRankingId", &monthly_id, "monthly ranking")?;
     Ok(json_response(entry.to_string()))
 }
 
 /// Fetches and caches the serialized monthly ranking report for a period.
 async fn fetch_monthly_body(state: &SharedState, monthly_id: i64) -> AppResult<Bytes> {
     let cfg = jp_config(state)?;
-    if monthly_id < 1 {
-        return Err(AppError::bad_request("monthlyId must be >= 1"));
-    }
+    require_positive_id(monthly_id, "monthlyId")?;
     let key = format!("monthly:{monthly_id}");
     cached_json(
         state,
@@ -402,15 +384,15 @@ async fn fetch_monthly_body(state: &SharedState, monthly_id: i64) -> AppResult<B
         state.config.cache_ttl_ranking_secs,
         &state.client.monthly_ranking_url(cfg, monthly_id),
         &USER_MONTHLY_RANKING_RANKING_RESPONSE_SCHEMA,
-        |root| Ok(serde_json::to_value(models::monthly_ranking_report(&root))?),
+        |root| Ok(models::monthly_ranking_report(&root)),
     )
     .await
 }
 
-/// Fetches the monthly ranking report as a value for sub-endpoint extraction.
-async fn fetch_monthly_ranking_value(state: &SharedState, monthly_id: i64) -> AppResult<Value> {
+async fn monthly_ranking_users(state: &SharedState, monthly_id: i64, field: &str) -> AppResult<Json<Value>> {
     let body = fetch_monthly_body(state, monthly_id).await?;
-    Ok(serde_json::from_slice(&body)?)
+    let mut full: Value = serde_json::from_slice(&body)?;
+    Ok(Json(json!({ "users": full[field].take() })))
 }
 
 /// GET /api/{server}/monthly-ranking/{monthly_id} — near/top/border users.
@@ -427,12 +409,7 @@ pub async fn monthly_ranking_top(
     State(state): State<SharedState>,
     Path((_server, monthly_id)): Path<(String, i64)>,
 ) -> AppResult<Json<Value>> {
-    let full = fetch_monthly_ranking_value(&state, monthly_id).await?;
-    let users = full
-        .get("monthlyRankingPointTopUsers")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    Ok(Json(json!({ "users": users })))
+    monthly_ranking_users(&state, monthly_id, "monthlyRankingPointTopUsers").await
 }
 
 /// GET /api/{server}/monthly-ranking/{monthly_id}/border — border users only.
@@ -440,12 +417,7 @@ pub async fn monthly_ranking_border(
     State(state): State<SharedState>,
     Path((_server, monthly_id)): Path<(String, i64)>,
 ) -> AppResult<Json<Value>> {
-    let full = fetch_monthly_ranking_value(&state, monthly_id).await?;
-    let users = full
-        .get("monthlyRankingPointBorderUsers")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
-    Ok(Json(json!({ "users": users })))
+    monthly_ranking_users(&state, monthly_id, "monthlyRankingPointBorderUsers").await
 }
 
 // ============================================================================
@@ -461,7 +433,11 @@ async fn fetch_event_master_body(state: &SharedState) -> AppResult<Bytes> {
         state.config.cache_ttl_master_secs,
         &state.client.event_master_url(cfg),
         &MASTER_EVENT_LIST_SCHEMA,
-        |root| Ok(json!({ "entries": serde_json::to_value(models::event_list(&root))? })),
+        |root| {
+            Ok(Entries {
+                entries: models::event_list(&root),
+            })
+        },
     )
     .await
 }
@@ -474,33 +450,16 @@ pub async fn event_master(State(state): State<SharedState>) -> AppResult<Respons
 
 /// GET /api/{server}/events/{event_id} — one event from the cached master list.
 pub async fn event_single(State(state): State<SharedState>, Path((_server, event_id)): Path<(String, i64)>) -> AppResult<Response> {
-    if event_id < 1 {
-        return Err(AppError::bad_request("eventId must be >= 1"));
-    }
-    let events = fetch_event_master_value(&state).await?;
-    let entry = events
-        .as_array()
-        .and_then(|entries| {
-            entries
-                .iter()
-                .find(|entry| entry.get("eventId").and_then(Value::as_i64) == Some(event_id))
-        })
-        .cloned()
-        .ok_or_else(|| AppError::not_found(format!("event {event_id} not found")))?;
+    require_positive_id(event_id, "eventId")?;
+    let body = fetch_event_master_body(&state).await?;
+    let root: Value = serde_json::from_slice(&body)?;
+    let entry = find_entry(&root, "eventId", &event_id, "event")?;
     Ok(json_response(entry.to_string()))
-}
-
-/// Fetches the event master list as a bare entries array for type resolution.
-async fn fetch_event_master_value(state: &SharedState) -> AppResult<Value> {
-    let body = fetch_event_master_body(state).await?;
-    let wrapped: Value = serde_json::from_slice(&body)?;
-    Ok(wrapped.get("entries").cloned().unwrap_or_else(|| Value::Array(Vec::new())))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct EventRankingQuery {
-    /// Protobuf event type such as "medley" or "versus". When omitted, it is
-    /// resolved from the event master list.
+    /// Protobuf event type (resolved from the event master list when omitted).
     pub r#type: Option<String>,
     /// Optional music ID for challenge/versus per-song sub-rankings.
     pub mid: Option<i64>,
@@ -513,21 +472,19 @@ pub async fn event_ranking(
     Query(query): Query<EventRankingQuery>,
 ) -> AppResult<Response> {
     let cfg = jp_config(&state)?;
-    if event_id < 1 {
-        return Err(AppError::bad_request("eventId must be >= 1"));
-    }
+    require_positive_id(event_id, "eventId")?;
 
     let event_type = match &query.r#type {
         Some(t) => t.clone(),
         None => {
-            let events = fetch_event_master_value(&state).await?;
-            let entry = events
-                .as_array()
-                .and_then(|arr| arr.iter().find(|e| e.get("eventId").and_then(Value::as_i64) == Some(event_id)));
-            match entry.and_then(|e| e.get("eventType").and_then(Value::as_str)) {
-                Some(t) => t.to_string(),
-                None => return Err(AppError::not_found(format!("event {event_id} not found"))),
-            }
+            let body = fetch_event_master_body(&state).await?;
+            let root: Value = serde_json::from_slice(&body)?;
+            let entry = find_entry(&root, "eventId", &event_id, "event")?;
+            entry
+                .get("eventType")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| AppError::NotFound(format!("event {event_id} not found")))?
         }
     };
 
@@ -535,7 +492,7 @@ pub async fn event_ranking(
         Some(entry) => entry.1,
         None => {
             let supported: Vec<&str> = EVENT_TYPE_SCHEMAS.iter().map(|entry| entry.0).collect();
-            return Err(AppError::bad_request(format!(
+            return Err(AppError::BadRequest(format!(
                 "unsupported event type \"{event_type}\", supported: {}",
                 supported.join(", ")
             )));
@@ -545,7 +502,7 @@ pub async fn event_ranking(
     let key = format!("event-ranking:{event_id}:{event_type}:{}", query.mid.unwrap_or(0));
     let url = state.client.event_ranking_url(cfg, event_id, &event_type, query.mid);
     let body = cached_json(&state, &key, state.config.cache_ttl_ranking_secs, &url, schema, |root| {
-        Ok(serde_json::to_value(models::event_ranking_report(&root, &event_type))?)
+        Ok(models::event_ranking_report(&root, &event_type))
     })
     .await?;
     Ok(json_response(body))
@@ -620,11 +577,14 @@ filtered_master_handlers! {
     band_characters(band_id) => ("character-master", character_master_url, CHARACTER_LIST_SCHEMA, "bandId", "bandId");
 }
 
-/// Card sections reuse the situation list cache and preserve upstream fields.
-async fn card_section(state: &SharedState, card_id: i64, section: &str) -> AppResult<Response> {
-    if card_id < 1 {
-        return Err(AppError::bad_request("cardId must be >= 1"));
-    }
+enum CardSection {
+    Levels,
+    Episodes,
+    Training,
+}
+
+async fn card_section(state: &SharedState, card_id: i64, section: CardSection) -> AppResult<Response> {
+    require_positive_id(card_id, "cardId")?;
     let cfg = jp_config(state)?;
     let root = master_list_value(
         state,
@@ -633,38 +593,34 @@ async fn card_section(state: &SharedState, card_id: i64, section: &str) -> AppRe
         &SITUATION_LIST_SCHEMA,
     )
     .await?;
-    let card = find_entry(&root, "situationId", card_id, "card")?;
+    let card = find_entry(&root, "situationId", &card_id, "card")?;
     let value = match section {
-        "levels" => json!({ "entries": card.get("levels").cloned().unwrap_or_else(|| json!([])) }),
-        "episodes" => {
+        CardSection::Levels => json!({ "entries": card.get("levels").cloned().unwrap_or_else(|| json!([])) }),
+        CardSection::Episodes => {
             json!({ "entries": card.get("episodes").and_then(|episodes| episodes.get("entries")).cloned().unwrap_or_else(|| json!([])) })
         }
-        _ => card
+        CardSection::Training => card
             .get("training")
             .cloned()
-            .ok_or_else(|| AppError::not_found(format!("card {card_id} has no training data")))?,
+            .ok_or_else(|| AppError::NotFound(format!("card {card_id} has no training data")))?,
     };
     Ok(json_response(value.to_string()))
 }
 
 pub async fn card_levels(State(state): State<SharedState>, Path((_server, card_id)): Path<(String, i64)>) -> AppResult<Response> {
-    card_section(&state, card_id, "levels").await
+    card_section(&state, card_id, CardSection::Levels).await
 }
 
 pub async fn card_episodes(State(state): State<SharedState>, Path((_server, card_id)): Path<(String, i64)>) -> AppResult<Response> {
-    card_section(&state, card_id, "episodes").await
+    card_section(&state, card_id, CardSection::Episodes).await
 }
 
 pub async fn card_training(State(state): State<SharedState>, Path((_server, card_id)): Path<(String, i64)>) -> AppResult<Response> {
-    card_section(&state, card_id, "training").await
+    card_section(&state, card_id, CardSection::Training).await
 }
 
-/// Join character membership to cards; character IDs are not assumed to be
-/// contiguous or to encode the band ID.
 pub async fn band_cards(State(state): State<SharedState>, Path((_server, band_id)): Path<(String, i64)>) -> AppResult<Response> {
-    if band_id < 1 {
-        return Err(AppError::bad_request("bandId must be >= 1"));
-    }
+    require_positive_id(band_id, "bandId")?;
     let cfg = jp_config(&state)?;
     let characters = master_list_value(
         &state,
@@ -705,14 +661,10 @@ pub async fn band_cards(State(state): State<SharedState>, Path((_server, band_id
 // Master data
 // ============================================================================
 
-/// GET /api/{server}/music/{music_id} — a single music master entry. The
-/// upstream `music/{id}` response is a bare object (verified by live probe),
-/// not the `entries` wrapper the list endpoint uses.
+/// GET /api/{server}/music/{music_id} — a single music master entry.
 pub async fn music_single(State(state): State<SharedState>, Path((_server, music_id)): Path<(String, i64)>) -> AppResult<Response> {
     let cfg = jp_config(&state)?;
-    if music_id < 1 {
-        return Err(AppError::bad_request("musicId must be >= 1"));
-    }
+    require_positive_id(music_id, "musicId")?;
     let key = format!("music-single:{music_id}");
     master_response(&state, &key, &state.client.music_single_url(cfg, music_id), &MUSIC_SCHEMA).await
 }
@@ -738,14 +690,10 @@ map_handlers! {
     degree_master, degree_single => ("degree-master", degree_master_url, DEGREE_MAP_SCHEMA, "degreeId", i64);
 }
 
-/// GET /api/{server}/characters/{character_id} — a single character master
-/// entry. The upstream `character/{id}` response is a bare object (verified by
-/// live probe), not the `entries` wrapper the list endpoint uses.
+/// GET /api/{server}/characters/{character_id} — a single character master entry.
 pub async fn character_single(State(state): State<SharedState>, Path((_server, character_id)): Path<(String, i64)>) -> AppResult<Response> {
     let cfg = jp_config(&state)?;
-    if character_id < 1 {
-        return Err(AppError::bad_request("characterId must be >= 1"));
-    }
+    require_positive_id(character_id, "characterId")?;
     let key = format!("character-single:{character_id}");
     master_response(
         &state,
@@ -756,36 +704,31 @@ pub async fn character_single(State(state): State<SharedState>, Path((_server, c
     .await
 }
 
-/// GET /api/{server}/skills/normalized — skills grouped by ID with an ordered
-/// level list and an explicit duration field. The raw endpoint remains
-/// unchanged for backwards compatibility.
+/// GET /api/{server}/skills/normalized — skills grouped by ID with ordered levels.
 pub async fn skill_master_normalized(State(state): State<SharedState>) -> AppResult<Response> {
     let cfg = jp_config(&state)?;
     let root = master_list_value(&state, "skill-master", &state.client.skill_master_url(cfg), &SKILL_LIST_SCHEMA).await?;
-    Ok(json_response(
-        json!({ "entries": serde_json::to_value(models::skill_list(&root))? }).to_string(),
-    ))
+    let body = serde_json::to_vec(&Entries {
+        entries: models::skill_list(&root),
+    })?;
+    Ok(json_response(body))
 }
 
 /// GET /api/{server}/skills/{skill_id} — one normalized skill with all levels.
 pub async fn skill_single(State(state): State<SharedState>, Path((_server, skill_id)): Path<(String, i64)>) -> AppResult<Response> {
-    if skill_id < 1 {
-        return Err(AppError::bad_request("skillId must be >= 1"));
-    }
+    require_positive_id(skill_id, "skillId")?;
     let cfg = jp_config(&state)?;
     let root = master_list_value(&state, "skill-master", &state.client.skill_master_url(cfg), &SKILL_LIST_SCHEMA).await?;
     let skill = models::skill_list(&root)
         .into_iter()
         .find(|skill| skill.skill_id == skill_id)
-        .ok_or_else(|| AppError::not_found(format!("skill {skill_id} not found")))?;
-    Ok(json_response(serde_json::to_string(&skill)?))
+        .ok_or_else(|| AppError::NotFound(format!("skill {skill_id} not found")))?;
+    Ok(json_response(serde_json::to_vec(&skill)?))
 }
 
 /// GET /api/{server}/skills/{skill_id}/cards — cards using a skill.
 pub async fn skill_cards(State(state): State<SharedState>, Path((_server, skill_id)): Path<(String, i64)>) -> AppResult<Response> {
-    if skill_id < 1 {
-        return Err(AppError::bad_request("skillId must be >= 1"));
-    }
+    require_positive_id(skill_id, "skillId")?;
     let cfg = jp_config(&state)?;
     let root = master_list_value(
         &state,
@@ -858,9 +801,7 @@ pub async fn user_music_scores_single(
     State(state): State<SharedState>,
     Path((_server, music_id)): Path<(String, i64)>,
 ) -> AppResult<Response> {
-    if music_id < 1 {
-        return Err(AppError::bad_request("musicId must be >= 1"));
-    }
+    require_positive_id(music_id, "musicId")?;
     let cfg = jp_config(&state)?;
     let root = suite_user_value(&state, &format!("suite-user:{}", cfg.uid)).await?;
     let entries: Vec<Value> = music_scores(&root, music_id)
@@ -888,16 +829,14 @@ pub async fn user_music_status(
     Path((_server, music_id)): Path<(String, i64)>,
     Query(query): Query<UserMusicStatusQuery>,
 ) -> AppResult<Response> {
-    if music_id < 1 {
-        return Err(AppError::bad_request("musicId must be >= 1"));
-    }
+    require_positive_id(music_id, "musicId")?;
 
     let raw_difficulty = query
         .difficulty
         .as_deref()
-        .ok_or_else(|| AppError::bad_request("difficulty is required"))?;
+        .ok_or_else(|| AppError::BadRequest("difficulty is required".into()))?;
     let difficulty = normalize_music_difficulty(raw_difficulty).ok_or_else(|| {
-        AppError::bad_request(format!(
+        AppError::BadRequest(format!(
             "unsupported difficulty \"{raw_difficulty}\", supported: {}",
             MUSIC_DIFFICULTIES.join(", ")
         ))
@@ -908,8 +847,7 @@ pub async fn user_music_status(
     Ok(json_response(suite_music_status_value(&root, music_id, difficulty).to_string()))
 }
 
-/// GET /api/{server}/user/music-clear-info — aggregate clear/FC/AP counts by
-/// difficulty from the same official suite snapshot.
+/// GET /api/{server}/user/music-clear-info — aggregate clear/FC/AP counts by difficulty.
 pub async fn user_music_clear_info(State(state): State<SharedState>) -> AppResult<Response> {
     let cfg = jp_config(&state)?;
     let root = suite_user_value(&state, &format!("suite-user:{}", cfg.uid)).await?;

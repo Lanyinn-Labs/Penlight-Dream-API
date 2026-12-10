@@ -3,13 +3,8 @@
 //! Malformed tails and wire-type mismatches are ignored, as in the reference.
 
 use serde_json::{Map, Value};
-use thiserror::Error;
 
 use super::schema::{ProtoType, Schema};
-
-#[derive(Debug, Error)]
-#[error("{0}")]
-pub struct ProtoError(pub String);
 
 enum RawData<'a> {
     Varint(u64),
@@ -62,7 +57,7 @@ fn parse(data: RawData<'_>, wire: u8, ty: ProtoType) -> Option<Value> {
         (ProtoType::Int | ProtoType::Long, 0, RawData::Varint(v)) => Some(Value::from(v as i64)),
         (ProtoType::Bool, 0, RawData::Varint(v)) => Some(Value::Bool(v == 1)),
         (ProtoType::String, 2, RawData::Bytes(b)) => Some(Value::String(String::from_utf8_lossy(b).into_owned())),
-        (ProtoType::Message(sub), 2, RawData::Bytes(b)) => decode(b, sub).ok(),
+        (ProtoType::Message(sub), 2, RawData::Bytes(b)) => Some(decode(b, sub)),
         (ProtoType::Float, 5, RawData::Bytes(b)) => Some(Value::from(f32::from_le_bytes(b.try_into().ok()?))),
         _ => None,
     }
@@ -70,7 +65,7 @@ fn parse(data: RawData<'_>, wire: u8, ty: ProtoType) -> Option<Value> {
 
 /// Decodes known fields in wire order. Repeated values preserve source order;
 /// singular fields retain the last valid occurrence.
-pub fn decode(buf: &[u8], schema: &Schema) -> Result<Value, ProtoError> {
+pub fn decode(buf: &[u8], schema: &Schema) -> Value {
     let mut result = Map::new();
     let mut offset = 0;
     while let Some((tag, wire, data)) = read_field(buf, &mut offset) {
@@ -89,7 +84,7 @@ pub fn decode(buf: &[u8], schema: &Schema) -> Result<Value, ProtoError> {
             result.insert(field.name.to_string(), value);
         }
     }
-    Ok(Value::Object(result))
+    Value::Object(result)
 }
 
 #[cfg(test)]
@@ -113,11 +108,8 @@ mod tests {
     #[test]
     fn preserves_order_last_valid_value_and_nested_messages() {
         let buf = [8, 1, 18, 1, b'a', 8, 2, 18, 1, b'b', 10, 1, 0, 26, 2, 8, 3];
-        assert_eq!(
-            decode(&buf, &SCHEMA).unwrap(),
-            json!({"id": 2, "names": ["a", "b"], "child": {"id": 3}})
-        );
-        assert_eq!(decode(&[16, 1], &SCHEMA).unwrap(), json!({"names": []}));
+        assert_eq!(decode(&buf, &SCHEMA), json!({"id": 2, "names": ["a", "b"], "child": {"id": 3}}));
+        assert_eq!(decode(&[16, 1], &SCHEMA), json!({"names": []}));
     }
 
     #[test]
@@ -125,10 +117,10 @@ mod tests {
         let mut negative = vec![8];
         negative.extend_from_slice(&[255; 9]);
         negative.push(1);
-        assert_eq!(decode(&negative, &SCHEMA).unwrap(), json!({"id": -1}));
+        assert_eq!(decode(&negative, &SCHEMA), json!({"id": -1}));
         *negative.last_mut().unwrap() = 2;
-        assert_eq!(decode(&negative, &SCHEMA).unwrap(), json!({}));
-        assert_eq!(decode(&[8, 128], &SCHEMA).unwrap(), json!({}));
+        assert_eq!(decode(&negative, &SCHEMA), json!({}));
+        assert_eq!(decode(&[8, 128], &SCHEMA), json!({}));
     }
 
     #[test]
@@ -136,8 +128,8 @@ mod tests {
         let mut buf = vec![42, 3, 1, 2, 3, 8, 7, 18];
         buf.extend_from_slice(&[255; 9]);
         buf.push(1);
-        assert_eq!(decode(&buf, &SCHEMA).unwrap(), json!({"id": 7}));
-        assert_eq!(decode(&[8, 7, 18, 3, b'a'], &SCHEMA).unwrap(), json!({"id": 7}));
+        assert_eq!(decode(&buf, &SCHEMA), json!({"id": 7}));
+        assert_eq!(decode(&[8, 7, 18, 3, b'a'], &SCHEMA), json!({"id": 7}));
     }
 
     #[test]
@@ -146,6 +138,6 @@ mod tests {
         buf.extend_from_slice(&[0; 8]);
         buf.push(37);
         buf.extend_from_slice(&1.25f32.to_le_bytes());
-        assert_eq!(decode(&buf, &SCHEMA).unwrap(), json!({"value": 1.25}));
+        assert_eq!(decode(&buf, &SCHEMA), json!({"value": 1.25}));
     }
 }

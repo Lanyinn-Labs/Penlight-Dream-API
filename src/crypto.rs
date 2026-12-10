@@ -19,9 +19,8 @@ pub enum CryptoError {
 /// The key and IV are the 16-byte values configured per server in
 /// `GARUPA_ENCRYPTION_KEYS` and `GARUPA_ENCRYPTION_IVS`. Garupa payloads are
 /// always a multiple of the block size, so no padding step is needed.
-pub fn decrypt_aes_128_cbc(key: &[u8], iv: &[u8], payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    #[allow(clippy::manual_is_multiple_of)] // modulo form keeps pre-1.87 toolchains working
-    if payload.is_empty() || payload.len() % 16 != 0 {
+pub fn decrypt_aes_128_cbc(key: &[u8; 16], iv: &[u8; 16], payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    if payload.is_empty() || !payload.len().is_multiple_of(16) {
         return Err(CryptoError::InvalidPayload(payload.len()));
     }
 

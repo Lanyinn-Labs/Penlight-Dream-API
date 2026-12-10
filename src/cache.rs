@@ -31,7 +31,7 @@ impl Cache {
     /// entry when it has expired.
     pub fn get(&self, key: &str) -> Option<Bytes> {
         {
-            let map = self.inner.read().ok()?;
+            let map = self.inner.read().expect("cache lock poisoned");
             let entry = map.get(key)?;
             if Instant::now() < entry.expires_at {
                 return Some(entry.body.clone());
@@ -39,11 +39,10 @@ impl Cache {
         }
         // Expired: drop the read lock, then remove under the write lock so a
         // concurrent writer cannot be starved by a long read hold.
-        if let Ok(mut map) = self.inner.write() {
-            if let Some(entry) = map.get(key) {
-                if Instant::now() >= entry.expires_at {
-                    map.remove(key);
-                }
+        let mut map = self.inner.write().expect("cache lock poisoned");
+        if let Some(entry) = map.get(key) {
+            if Instant::now() >= entry.expires_at {
+                map.remove(key);
             }
         }
         None
@@ -51,33 +50,30 @@ impl Cache {
 
     /// Stores a body with the given TTL.
     pub fn set(&self, key: &str, body: Bytes, ttl: Duration) {
-        if let Ok(mut map) = self.inner.write() {
-            let now = Instant::now();
-            map.retain(|_, entry| now < entry.expires_at);
-            if ttl.is_zero() {
-                map.remove(key);
-                return;
-            }
-            if map.len() >= 1024 && !map.contains_key(key) {
-                if let Some(oldest) = map.iter().min_by_key(|(_, entry)| entry.expires_at).map(|(key, _)| key.clone()) {
-                    map.remove(&oldest);
-                }
-            }
-            map.insert(
-                key.to_string(),
-                Entry {
-                    body,
-                    expires_at: now + ttl,
-                },
-            );
+        let mut map = self.inner.write().expect("cache lock poisoned");
+        let now = Instant::now();
+        map.retain(|_, entry| now < entry.expires_at);
+        if ttl.is_zero() {
+            map.remove(key);
+            return;
         }
+        if map.len() >= 1024 && !map.contains_key(key) {
+            if let Some(oldest) = map.iter().min_by_key(|(_, entry)| entry.expires_at).map(|(key, _)| key.clone()) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(
+            key.to_string(),
+            Entry {
+                body,
+                expires_at: now + ttl,
+            },
+        );
     }
 
     /// Removes all entries.
     pub fn clear(&self) {
-        if let Ok(mut map) = self.inner.write() {
-            map.clear();
-        }
+        self.inner.write().expect("cache lock poisoned").clear();
     }
 
     /// Number of unexpired cached entries.
@@ -85,8 +81,10 @@ impl Cache {
         let now = Instant::now();
         self.inner
             .read()
-            .map(|m| m.values().filter(|entry| now < entry.expires_at).count())
-            .unwrap_or(0)
+            .expect("cache lock poisoned")
+            .values()
+            .filter(|entry| now < entry.expires_at)
+            .count()
     }
 }
 
@@ -118,15 +116,16 @@ struct FlightGuard<'a> {
 
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
-        let cell = self.cell.take().unwrap();
-        if let Ok(mut inflight) = self.owner.inflight.lock() {
-            if inflight.get(self.key).is_some_and(|slot| Arc::ptr_eq(slot, &cell)) && Arc::strong_count(&cell) == 2 {
-                inflight.remove(self.key);
-            }
-            // Drop our reference while holding the lock so simultaneous
-            // cancellations cannot both mistake the other for a live waiter.
-            drop(cell);
+        let Some(cell) = self.cell.take() else {
+            return;
+        };
+        let mut inflight = self.owner.inflight.lock().expect("inflight lock poisoned");
+        if inflight.get(self.key).is_some_and(|slot| Arc::ptr_eq(slot, &cell)) && Arc::strong_count(&cell) == 2 {
+            inflight.remove(self.key);
         }
+        // Drop our reference while holding the lock so simultaneous
+        // cancellations cannot both mistake the other for a live waiter.
+        drop(cell);
     }
 }
 
@@ -145,22 +144,19 @@ impl Coalescer {
         Fut: std::future::Future<Output = Result<Bytes, AppError>>,
     {
         let cell = {
-            let mut inflight = self.inflight.lock().unwrap();
+            let mut inflight = self.inflight.lock().expect("inflight lock poisoned");
             inflight.entry(key.to_string()).or_insert_with(|| Arc::new(OnceCell::new())).clone()
         };
-        let guard = FlightGuard {
+        let mut guard = FlightGuard {
             owner: self,
             key,
             cell: Some(cell),
         };
-        let cell = guard.cell.as_ref().unwrap();
-        let outcome = cell.get_or_init(fetch).await.clone();
-        if let Ok(mut inflight) = self.inflight.lock() {
-            if let Some(slot) = inflight.get(key) {
-                if Arc::ptr_eq(slot, cell) {
-                    inflight.remove(key);
-                }
-            }
+        let outcome = guard.cell.as_ref().expect("guard cell present").get_or_init(fetch).await.clone();
+        let cell = guard.cell.take().expect("guard cell present");
+        let mut inflight = self.inflight.lock().expect("inflight lock poisoned");
+        if inflight.get(key).is_some_and(|slot| Arc::ptr_eq(slot, &cell)) {
+            inflight.remove(key);
         }
         outcome
     }

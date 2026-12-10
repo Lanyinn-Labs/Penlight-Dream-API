@@ -19,10 +19,10 @@ pub struct ServerConfig {
     pub user_agent: String,
     /// `X-ClientPlatform` header value.
     pub client_platform: String,
-    /// AES-128-CBC encryption key, exactly 16 bytes.
-    pub encryption_key: Vec<u8>,
-    /// AES-128-CBC IV, exactly 16 bytes.
-    pub encryption_iv: Vec<u8>,
+    /// AES-128-CBC encryption key.
+    pub encryption_key: [u8; 16],
+    /// AES-128-CBC initialization vector.
+    pub encryption_iv: [u8; 16],
     /// App Store lookup URL used to auto-detect the client version.
     pub package_url: String,
 }
@@ -43,8 +43,8 @@ impl ServerConfig {
             unity_version: String::new(),
             user_agent: String::new(),
             client_platform: String::new(),
-            encryption_key: Vec::new(),
-            encryption_iv: Vec::new(),
+            encryption_key: [0; 16],
+            encryption_iv: [0; 16],
             package_url: String::new(),
         }
     }
@@ -73,17 +73,27 @@ pub enum ConfigError {
     MissingField(&'static str),
     #[error("{field} must be exactly 16 bytes, got {length}")]
     CipherLength { field: &'static str, length: usize },
+    #[error("invalid value for {field}: {value}")]
+    InvalidValue { field: &'static str, value: String },
 }
 
-fn to_string(raw: Option<String>, fallback: &str) -> String {
+fn env_trimmed(key: &str) -> Option<String> {
+    env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn env_or(key: &str, fallback: &str) -> String {
+    env_trimmed(key).unwrap_or_else(|| fallback.to_string())
+}
+
+fn parse_value<T: std::str::FromStr>(raw: Option<String>, field: &'static str, fallback: T) -> Result<T, ConfigError> {
     match raw {
-        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
-        _ => fallback.to_string(),
+        Some(v) => v.parse().map_err(|_| ConfigError::InvalidValue { field, value: v }),
+        None => Ok(fallback),
     }
 }
 
-fn parse_or<T: std::str::FromStr>(raw: Option<String>, fallback: T) -> T {
-    raw.and_then(|value| value.trim().parse().ok()).unwrap_or(fallback)
+fn parse_env<T: std::str::FromStr>(key: &'static str, fallback: T) -> Result<T, ConfigError> {
+    parse_value(env_trimmed(key), key, fallback)
 }
 
 /// Converts a raw server base into the canonical Garupa API base URL.
@@ -107,39 +117,32 @@ fn to_base_url(raw: &str) -> String {
     }
 }
 
-/// Converts a string to a 16-byte cipher key or IV.
-fn to_cipher_bytes(raw: &str, field: &'static str) -> Result<Vec<u8>, ConfigError> {
-    let bytes = raw.trim().as_bytes().to_vec();
-    if bytes.len() != 16 {
-        return Err(ConfigError::CipherLength {
-            field,
-            length: bytes.len(),
-        });
-    }
-    Ok(bytes)
+/// Converts a trimmed string to a 16-byte cipher key or IV.
+fn to_cipher_bytes(raw: &str, field: &'static str) -> Result<[u8; 16], ConfigError> {
+    let bytes = raw.as_bytes();
+    bytes.try_into().map_err(|_| ConfigError::CipherLength {
+        field,
+        length: bytes.len(),
+    })
 }
 
 impl Config {
     /// Builds the configuration from environment variables, including `.env`.
     pub fn from_env() -> Result<Self, ConfigError> {
-        // Load `.env.local` first so it takes precedence, then `.env`.
-        // `.env.example` is not loaded because it holds only placeholders.
+        // `.env.local` takes precedence over `.env`.
         let _ = dotenvy::from_path(".env.local");
-        dotenvy::from_path(".env").ok();
+        let _ = dotenvy::from_path(".env");
 
-        let base = to_base_url(&to_string(env::var("GARUPA_SERVER_BASES").ok(), ""));
-        let uid = to_string(env::var("GARUPA_UIDS").ok(), "");
-        let uuid = to_string(env::var("GARUPA_UUIDS").ok(), "");
-        let key_raw = to_string(env::var("GARUPA_ENCRYPTION_KEYS").ok(), "");
-        let iv_raw = to_string(env::var("GARUPA_ENCRYPTION_IVS").ok(), "");
+        let base = to_base_url(&env_or("GARUPA_SERVER_BASES", ""));
+        let uid = env_or("GARUPA_UIDS", "");
+        let uuid = env_or("GARUPA_UUIDS", "");
+        let key_raw = env_or("GARUPA_ENCRYPTION_KEYS", "");
+        let iv_raw = env_or("GARUPA_ENCRYPTION_IVS", "");
 
         let server = if base.is_empty() {
             ServerConfig::disabled()
         } else if uid.is_empty() && uuid.is_empty() && key_raw.is_empty() && iv_raw.is_empty() {
-            // Base URL configured but every credential field is empty, which is
-            // the state of a freshly copied .env.example. Disable the server with
-            // a warning instead of exiting, so a first `docker compose up` starts
-            // and /health responds rather than crash-looping on missing fields.
+            // Allow startup with /health when .env was copied from .env.example without credentials.
             eprintln!(
                 "warning: GARUPA_SERVER_BASES is set but GARUPA_UIDS, GARUPA_UUIDS, \
                  GARUPA_ENCRYPTION_KEYS and GARUPA_ENCRYPTION_IVS are empty; \
@@ -162,10 +165,10 @@ impl Config {
             let encryption_key = to_cipher_bytes(&key_raw, "GARUPA_ENCRYPTION_KEYS")?;
             let encryption_iv = to_cipher_bytes(&iv_raw, "GARUPA_ENCRYPTION_IVS")?;
 
-            let client_version = to_string(env::var("GARUPA_CLIENT_VERSIONS").ok(), "10.1.3");
-            let unity_version = to_string(env::var("GARUPA_UNITY_VERSIONS").ok(), "2021.3.45f2");
+            let client_version = env_or("GARUPA_CLIENT_VERSIONS", "10.1.3");
+            let unity_version = env_or("GARUPA_UNITY_VERSIONS", "2021.3.45f2");
             let default_user_agent = format!("UnityPlayer/{unity_version} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)");
-            let user_agent = to_string(env::var("GARUPA_USER_AGENTS").ok(), &default_user_agent);
+            let user_agent = env_or("GARUPA_USER_AGENTS", &default_user_agent);
 
             ServerConfig {
                 base,
@@ -174,9 +177,9 @@ impl Config {
                 client_version,
                 unity_version,
                 user_agent,
-                client_platform: to_string(env::var("GARUPA_CLIENT_PLATFORMS").ok(), "iOS"),
-                package_url: to_string(
-                    env::var("GARUPA_PACKAGE_URLS").ok(),
+                client_platform: env_or("GARUPA_CLIENT_PLATFORMS", "iOS"),
+                package_url: env_or(
+                    "GARUPA_PACKAGE_URLS",
                     "https://itunes.apple.com/jp/lookup?bundleId=jp.co.craftegg.band",
                 ),
                 encryption_key,
@@ -186,16 +189,43 @@ impl Config {
 
         Ok(Config {
             server,
-            host: to_string(env::var("HOST").ok(), "127.0.0.1"),
-            port: parse_or(env::var("PORT").ok(), 8080),
-            api_prefix: to_string(env::var("API_PREFIX").ok(), "/api"),
-            log_level: to_string(env::var("LOG_LEVEL").ok(), "info"),
-            http_timeout_ms: parse_or(env::var("GARUPA_HTTP_TIMEOUT_MS").ok(), 10_000),
-            cache_ttl_ranking_secs: parse_or(env::var("GARUPA_CACHE_TTL_RANKING").ok(), 30),
-            cache_ttl_master_secs: parse_or(env::var("GARUPA_CACHE_TTL_MASTER").ok(), 3600),
-            cache_ttl_user_secs: parse_or(env::var("GARUPA_CACHE_TTL_USER").ok(), 300),
-            version_ttl_secs: parse_or(env::var("GARUPA_VERSION_TTL_SECONDS").ok(), 3600),
-            api_key: to_string(env::var("API_KEY").ok(), ""),
+            host: env_or("HOST", "127.0.0.1"),
+            port: parse_env("PORT", 8080)?,
+            api_prefix: env_or("API_PREFIX", "/api"),
+            log_level: env_or("LOG_LEVEL", "info"),
+            http_timeout_ms: parse_env("GARUPA_HTTP_TIMEOUT_MS", 10_000)?,
+            cache_ttl_ranking_secs: parse_env("GARUPA_CACHE_TTL_RANKING", 30)?,
+            cache_ttl_master_secs: parse_env("GARUPA_CACHE_TTL_MASTER", 3600)?,
+            cache_ttl_user_secs: parse_env("GARUPA_CACHE_TTL_USER", 300)?,
+            version_ttl_secs: parse_env("GARUPA_VERSION_TTL_SECONDS", 3600)?,
+            api_key: env_or("API_KEY", ""),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_base_urls_and_cipher_bytes() {
+        assert_eq!(to_base_url("api.garupa.jp"), "https://api.garupa.jp/api/");
+        assert_eq!(to_base_url("https://example.com/api"), "https://example.com/api/");
+        assert_eq!(to_base_url("  "), "");
+        assert_eq!(to_cipher_bytes("0123456789abcdef", "KEY").unwrap(), *b"0123456789abcdef");
+        assert!(matches!(
+            to_cipher_bytes("short", "KEY"),
+            Err(ConfigError::CipherLength { field: "KEY", length: 5 })
+        ));
+    }
+
+    #[test]
+    fn checked_numeric_parsing_rejects_invalid_values() {
+        assert_eq!(parse_value(None, "PORT", 8080u16).unwrap(), 8080);
+        assert_eq!(parse_value(Some("9090".into()), "PORT", 8080u16).unwrap(), 9090);
+        assert!(matches!(
+            parse_value(Some("abc".into()), "PORT", 8080u16),
+            Err(ConfigError::InvalidValue { field: "PORT", .. })
+        ));
     }
 }

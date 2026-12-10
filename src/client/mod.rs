@@ -1,6 +1,4 @@
-//! Garupa official-game API client: request signing and AES decryption.
-//! Ported from GarupaSpeedTracker's `backend/src/api/garupa.ts`, keeping only
-//! the non-CN path since this project targets the JP server.
+//! Garupa game API client: request signing and AES decryption.
 
 use std::io::Read;
 use std::sync::Mutex;
@@ -15,24 +13,24 @@ use crate::config::{Config, ServerConfig};
 use crate::crypto::decrypt_aes_128_cbc;
 use crate::error::{AppError, AppResult};
 
+fn header_value(name: &str, value: &str) -> AppResult<HeaderValue> {
+    HeaderValue::from_str(value).map_err(|e| AppError::Internal(format!("invalid header value for {name}: {e}")))
+}
+
 /// Builds the request headers required by the Garupa API.
-fn build_headers(cfg: &ServerConfig, client_version: &str) -> HeaderMap {
+fn build_headers(cfg: &ServerConfig, client_version: &str) -> AppResult<HeaderMap> {
     let mut headers = HeaderMap::new();
 
-    fn hv(s: &str) -> HeaderValue {
-        HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static(""))
-    }
+    headers.insert("User-Agent", header_value("GARUPA_USER_AGENTS", &cfg.user_agent)?);
+    headers.insert("X-Unity-Version", header_value("GARUPA_UNITY_VERSIONS", &cfg.unity_version)?);
+    headers.insert("X-ClientPlatform", header_value("GARUPA_CLIENT_PLATFORMS", &cfg.client_platform)?);
+    headers.insert("X-ClientVersion", header_value("X-ClientVersion", client_version)?);
+    headers.insert("X-Signature", header_value("GARUPA_UUIDS", &cfg.uuid)?);
+    headers.insert("Accept-Encoding", HeaderValue::from_static("deflate, gzip"));
+    headers.insert("Content-Type", HeaderValue::from_static("application/octet-stream"));
+    headers.insert("Accept", HeaderValue::from_static("application/octet-stream"));
 
-    headers.insert("User-Agent", hv(&cfg.user_agent));
-    headers.insert("X-Unity-Version", hv(&cfg.unity_version));
-    headers.insert("X-ClientPlatform", hv(&cfg.client_platform));
-    headers.insert("X-ClientVersion", hv(client_version));
-    headers.insert("X-Signature", hv(&cfg.uuid));
-    headers.insert("Accept-Encoding", hv("deflate, gzip"));
-    headers.insert("Content-Type", hv("application/octet-stream"));
-    headers.insert("Accept", hv("application/octet-stream"));
-
-    headers
+    Ok(headers)
 }
 
 /// Caches the auto-detected client version, refreshed from the App Store lookup.
@@ -55,7 +53,7 @@ impl VersionCache {
     /// URL when the cache is stale. Falls back to the configured static version
     /// on any lookup failure.
     async fn get(&self, cfg: &ServerConfig) -> String {
-        if let Some((version, at)) = self.inner.lock().unwrap().clone() {
+        if let Some((version, at)) = self.inner.lock().expect("version cache lock poisoned").clone() {
             if at.elapsed() < self.ttl {
                 return version;
             }
@@ -63,12 +61,15 @@ impl VersionCache {
 
         match self.fetch_from_store(cfg).await {
             Ok(version) => {
-                self.inner.lock().unwrap().replace((version.clone(), Instant::now()));
+                self.inner
+                    .lock()
+                    .expect("version cache lock poisoned")
+                    .replace((version.clone(), Instant::now()));
                 version
             }
             Err(e) => {
                 warn!("client version lookup failed: {e}");
-                if let Some((version, _)) = self.inner.lock().unwrap().clone() {
+                if let Some((version, _)) = self.inner.lock().expect("version cache lock poisoned").clone() {
                     version
                 } else {
                     cfg.client_version.clone()
@@ -80,7 +81,7 @@ impl VersionCache {
     /// Drops the cached version so the next read refetches from the store.
     /// Used when the game API reports the client version is out of date.
     fn drop_cache(&self) {
-        self.inner.lock().unwrap().take();
+        self.inner.lock().expect("version cache lock poisoned").take();
     }
 
     async fn fetch_from_store(&self, cfg: &ServerConfig) -> Result<String, AppError> {
@@ -110,6 +111,18 @@ struct FetchRaw {
 
 impl GarupaClient {
     pub fn new(config: &Config) -> AppResult<Self> {
+        if config.server.enabled() {
+            for (name, val) in [
+                ("GARUPA_USER_AGENTS", &config.server.user_agent),
+                ("GARUPA_UNITY_VERSIONS", &config.server.unity_version),
+                ("GARUPA_CLIENT_PLATFORMS", &config.server.client_platform),
+                ("GARUPA_UUIDS", &config.server.uuid),
+                ("GARUPA_CLIENT_VERSIONS", &config.server.client_version),
+            ] {
+                header_value(name, val)?;
+            }
+        }
+
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(config.http_timeout_ms))
             .build()
@@ -157,41 +170,41 @@ impl GarupaClient {
         }
     }
 
-    fn expect_success(&self, raw: &FetchRaw) -> AppResult<()> {
-        if (200..300).contains(&raw.status) {
-            Ok(())
-        } else {
-            Err(AppError::Upstream(raw.status))
-        }
-    }
-
-    async fn fetch_with_current_version(&self, cfg: &ServerConfig, url: &str) -> AppResult<FetchRaw> {
-        let client_version = self.client_version(cfg).await;
-        self.fetch_raw(url, build_headers(cfg, &client_version)).await
-    }
-
     /// Fetches a Garupa endpoint and returns the decrypted protobuf bytes.
     ///
     /// A 426 response means the game updated and the current client version is
     /// stale; the version cache is dropped, refetched from the store, and the
     /// request retried once before the error is surfaced.
     pub async fn fetch(&self, cfg: &ServerConfig, url: &str) -> AppResult<Vec<u8>> {
-        let mut raw = self.fetch_with_current_version(cfg, url).await?;
+        let version = self.client_version(cfg).await;
+        let mut raw = self.fetch_raw(url, build_headers(cfg, &version)?).await?;
         if raw.status == 426 {
             self.versions.drop_cache();
-            raw = self.fetch_with_current_version(cfg, url).await?;
+            let version = self.client_version(cfg).await;
+            raw = self.fetch_raw(url, build_headers(cfg, &version)?).await?;
         }
-        self.expect_success(&raw)?;
+        if !(200..300).contains(&raw.status) {
+            return Err(AppError::Upstream(raw.status));
+        }
         self.decode_response_body(cfg, &raw)
     }
 
     /// Checks whether the server is reachable by hitting its `/application` endpoint.
     pub async fn check_health(&self, cfg: &ServerConfig) -> bool {
         let url = format!("{}application", cfg.base);
-        let headers = build_headers(cfg, &cfg.client_version);
+        let headers = match build_headers(cfg, &cfg.client_version) {
+            Ok(headers) => headers,
+            Err(e) => {
+                warn!("health check header error: {e}");
+                return false;
+            }
+        };
         match self.http.get(url).headers(headers).timeout(Duration::from_secs(3)).send().await {
             Ok(resp) => resp.status().is_success(),
-            Err(_) => false,
+            Err(e) => {
+                warn!("health check failed: {e}");
+                false
+            }
         }
     }
 }
@@ -274,11 +287,7 @@ impl GarupaClient {
         format!("{}user/{}", cfg.base, cfg.uid)
     }
 
-    /// Returns the authenticated user's complete game-data snapshot.
-    ///
-    /// Unlike the individual `/user/{uid}/...` resources, this suite response
-    /// contains the area-item map and character-rank map used by the profile
-    /// screen.
+    /// User's suite game-data snapshot (area items, character ranks, scores).
     pub fn suite_user_url(&self, cfg: &ServerConfig) -> String {
         format!("{}suite/user/{}", cfg.base, cfg.uid)
     }

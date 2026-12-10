@@ -4,24 +4,20 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
 // ============================================================================
 // Skill master
 // ============================================================================
 
-/// A localized string. Only JP is populated because this service currently
-/// talks exclusively to the Japanese game server; the object shape leaves room
-/// for additional server locales without changing the response field type.
+/// Localized string (`jp` only).
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalizedString {
     pub jp: String,
 }
 
-/// One level of a normalized skill. The upstream skill master calls the
-/// duration-like float `effectValue`; the normalized view exposes that value
-/// under its gameplay meaning while keeping the original raw endpoint intact.
+/// One level of a normalized skill.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillLevelInfo {
@@ -49,10 +45,7 @@ struct SkillLevelCandidate {
     skill_type: String,
 }
 
-/// Converts the game's flat `(skillId, skillLevel)` rows into a deterministic
-/// normalized list. Invalid identifiers are ignored and a duplicate level uses
-/// the last upstream row, matching protobuf decoding's last-value-wins behavior
-/// for singular fields.
+/// Groups flat `(skillId, skillLevel)` rows by skill ID (last row wins on duplicates).
 pub fn skill_list(root: &Value) -> Vec<SkillInfo> {
     let mut grouped: BTreeMap<i64, BTreeMap<i64, SkillLevelCandidate>> = BTreeMap::new();
 
@@ -122,23 +115,14 @@ pub fn skill_list(root: &Value) -> Vec<SkillInfo> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RankingUser {
-    /// Player UID from the `userId` field.
     pub uid: i64,
-    /// Player name.
     pub name: String,
-    /// Player introduction.
     pub introduction: String,
-    /// Player level from the `rankLevel` field.
     pub rank: i64,
-    /// Displayed card ID, resolved from profile situation or deck leader.
     pub sid: i64,
-    /// 1 when the displayed card is the after-training illustration.
     pub strained: i64,
-    /// Player's equipped profile degree IDs.
     pub degrees: Vec<i64>,
-    /// Ranking position from the `rank` field.
     pub tier: i64,
-    /// Ranking points from the `point` field.
     pub point: i64,
 }
 
@@ -150,8 +134,7 @@ fn str_of(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// Normalizes a decoded ranking user, resolving the displayed card exactly as
-/// the game client does by mirroring its `resolveDisplayCard` logic.
+/// Normalizes a decoded ranking user and resolves its displayed card.
 fn parse_user(v: &Value) -> RankingUser {
     let profile = v.get("userProfileSituation");
     let view_status = profile.and_then(|p| p.get("viewProfileSituationStatus")).and_then(Value::as_str);
@@ -228,8 +211,15 @@ pub fn monthly_ranking_report(root: &Value) -> MonthlyRankingReport {
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+fn parse_entries<T: DeserializeOwned>(root: &Value) -> Vec<T> {
+    root.get("entries")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|e| T::deserialize(e).ok()).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct MonthlyRankingReward {
     pub id: i64,
     pub monthly_ranking_id: i64,
@@ -240,8 +230,8 @@ pub struct MonthlyRankingReward {
     pub reward_quantity: i64,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct MonthlyRankingGrade {
     pub id: i64,
     pub monthly_ranking_id: i64,
@@ -253,8 +243,8 @@ pub struct MonthlyRankingGrade {
     pub ranking_threshold_flg: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct MonthlyRankingInfo {
     pub monthly_ranking_id: i64,
     pub monthly_ranking_name: String,
@@ -275,68 +265,7 @@ pub struct MonthlyRankingInfo {
 }
 
 pub fn monthly_ranking_list(root: &Value) -> Vec<MonthlyRankingInfo> {
-    root.get("entries")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|e| MonthlyRankingInfo {
-                    monthly_ranking_id: i64_of(e, "monthlyRankingId"),
-                    monthly_ranking_name: str_of(e, "monthlyRankingName"),
-                    asset_bundle_name: str_of(e, "assetBundleName"),
-                    bgm_asset_bundle_name: str_of(e, "bgmAssetBundleName"),
-                    bgm_file_name: str_of(e, "bgmFileName"),
-                    start_at: i64_of(e, "startAt"),
-                    end_at: i64_of(e, "endAt"),
-                    enable_flg: e.get("enableFlg").and_then(Value::as_bool).unwrap_or(false),
-                    public_start_at: i64_of(e, "publicStartAt"),
-                    public_end_at: i64_of(e, "publicEndAt"),
-                    distribution_start_at: i64_of(e, "distributionStartAt"),
-                    distribution_end_at: i64_of(e, "distributionEndAt"),
-                    reception_end_at: i64_of(e, "receptionEndAt"),
-                    aggregate_end_at: i64_of(e, "aggregateEndAt"),
-                    rewards: e
-                        .get("rewards")
-                        .and_then(Value::as_array)
-                        .map(|arr| parse_rewards(arr))
-                        .unwrap_or_default(),
-                    grades: e
-                        .get("grades")
-                        .and_then(Value::as_array)
-                        .map(|arr| parse_grades(arr))
-                        .unwrap_or_default(),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn parse_rewards(arr: &[Value]) -> Vec<MonthlyRankingReward> {
-    arr.iter()
-        .map(|r| MonthlyRankingReward {
-            id: i64_of(r, "id"),
-            monthly_ranking_id: i64_of(r, "monthlyRankingId"),
-            from_rank: i64_of(r, "fromRank"),
-            to_rank: i64_of(r, "toRank"),
-            reward_type: str_of(r, "rewardType"),
-            reward_id: i64_of(r, "rewardId"),
-            reward_quantity: i64_of(r, "rewardQuantity"),
-        })
-        .collect()
-}
-
-fn parse_grades(arr: &[Value]) -> Vec<MonthlyRankingGrade> {
-    arr.iter()
-        .map(|g| MonthlyRankingGrade {
-            id: i64_of(g, "id"),
-            monthly_ranking_id: i64_of(g, "monthlyRankingId"),
-            grade_ahead_type: str_of(g, "gradeAheadType"),
-            pt: i64_of(g, "pt"),
-            reward_type: str_of(g, "rewardType"),
-            reward_id: i64_of(g, "rewardId"),
-            reward_quantity: i64_of(g, "rewardQuantity"),
-            ranking_threshold_flg: g.get("rankingThresholdFlg").and_then(Value::as_bool).unwrap_or(false),
-        })
-        .collect()
+    parse_entries(root)
 }
 
 // ============================================================================
@@ -406,8 +335,8 @@ pub fn event_ranking_report(root: &Value, event_type: &str) -> EventRankingRepor
 // Event master
 // ============================================================================
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct EventPointReward {
     pub id: i64,
     pub event_id: i64,
@@ -418,8 +347,8 @@ pub struct EventPointReward {
     pub recommend_flg: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct EventRankingReward {
     pub id: i64,
     pub event_id: i64,
@@ -431,8 +360,8 @@ pub struct EventRankingReward {
     pub recommend_flg: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct EventInfo {
     pub event_id: i64,
     pub event_type: String,
@@ -456,69 +385,5 @@ pub struct EventInfo {
 }
 
 pub fn event_list(root: &Value) -> Vec<EventInfo> {
-    root.get("entries")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|e| EventInfo {
-                    event_id: i64_of(e, "eventId"),
-                    event_type: str_of(e, "eventType"),
-                    event_name: str_of(e, "eventName"),
-                    asset_bundle_name: str_of(e, "assetBundleName"),
-                    start_at: i64_of(e, "startAt"),
-                    end_at: i64_of(e, "endAt"),
-                    enable_flg: e.get("enableFlg").and_then(Value::as_bool).unwrap_or(false),
-                    public_start_at: i64_of(e, "publicStartAt"),
-                    public_end_at: i64_of(e, "publicEndAt"),
-                    distribution_start_at: i64_of(e, "distributionStartAt"),
-                    distribution_end_at: i64_of(e, "distributionEndAt"),
-                    bgm_asset_bundle_name: str_of(e, "bgmAssetBundleName"),
-                    bgm_file_name: str_of(e, "bgmFileName"),
-                    aggregate_end_at: i64_of(e, "aggregateEndAt"),
-                    event_exchanges_end_at: i64_of(e, "eventExchangesEndAt"),
-                    reception_end_at: i64_of(e, "receptionEndAt"),
-                    previous_event_id: i64_of(e, "previousEventId"),
-                    point_rewards: e
-                        .get("pointRewards")
-                        .and_then(Value::as_array)
-                        .map(|arr| parse_point_rewards(arr))
-                        .unwrap_or_default(),
-                    ranking_rewards: e
-                        .get("rankingRewards")
-                        .and_then(Value::as_array)
-                        .map(|arr| parse_ranking_rewards(arr))
-                        .unwrap_or_default(),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn parse_point_rewards(arr: &[Value]) -> Vec<EventPointReward> {
-    arr.iter()
-        .map(|r| EventPointReward {
-            id: i64_of(r, "id"),
-            event_id: i64_of(r, "eventId"),
-            point: i64_of(r, "point"),
-            reward_type: str_of(r, "rewardType"),
-            reward_id: i64_of(r, "rewardId"),
-            reward_quantity: i64_of(r, "rewardQuantity"),
-            recommend_flg: r.get("recommendFlg").and_then(Value::as_bool).unwrap_or(false),
-        })
-        .collect()
-}
-
-fn parse_ranking_rewards(arr: &[Value]) -> Vec<EventRankingReward> {
-    arr.iter()
-        .map(|r| EventRankingReward {
-            id: i64_of(r, "id"),
-            event_id: i64_of(r, "eventId"),
-            from_rank: i64_of(r, "fromRank"),
-            to_rank: i64_of(r, "toRank"),
-            reward_type: str_of(r, "rewardType"),
-            reward_id: i64_of(r, "rewardId"),
-            reward_quantity: i64_of(r, "rewardQuantity"),
-            recommend_flg: r.get("recommendFlg").and_then(Value::as_bool).unwrap_or(false),
-        })
-        .collect()
+    parse_entries(root)
 }

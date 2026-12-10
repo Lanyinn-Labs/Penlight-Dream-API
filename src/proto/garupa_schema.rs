@@ -1035,9 +1035,7 @@ pub static SITUATION_LEVEL_SCHEMA: Schema = Schema {
     ],
 };
 
-/// Reward granted by a card episode or special training. Field 1 is the item
-/// id, absent for pure-currency rewards like stars; field 4 is an unconfirmed
-/// sequence marker that is always 1 in live dumps.
+/// Reward granted by a card episode or special training.
 pub static SITUATION_EPISODE_REWARD_SCHEMA: Schema = Schema {
     fields: &[
         (1, field("rewardId", ProtoType::Int, false)),
@@ -1077,9 +1075,7 @@ pub static SITUATION_EPISODE_SCHEMA: Schema = Schema {
 
 list_schema!(SITUATION_EPISODE_LIST_SCHEMA => SITUATION_EPISODE_SCHEMA);
 
-/// Special-training data present on cards that can be trained. Fields 4-6
-/// are the stat bonuses granted and field 7 the item rewards; the official
-/// field names are inferred from a live dump.
+/// Special-training data present on trainable cards.
 pub static SITUATION_TRAINING_SCHEMA: Schema = Schema {
     fields: &[
         (1, field("situationId", ProtoType::Int, false)),
@@ -1125,8 +1121,7 @@ list_schema!(SITUATION_LIST_SCHEMA => SITUATION_SCHEMA);
 // Shop
 // ============================================================================
 
-/// Shop where area items and music are exchanged. Field 2 is a per-type order
-/// hint discovered from a live dump; its exact meaning is unconfirmed.
+/// Shop where area items and music are exchanged.
 pub static SHOP_SCHEMA: Schema = Schema {
     fields: &[
         (1, field("shopId", ProtoType::Int, false)),
@@ -1252,9 +1247,7 @@ pub static USER_PRESENT_SCHEMA: Schema = Schema {
     ],
 };
 
-/// Present box summary. Field 1 is a max-slot sentinel that is i64::MAX on a
-/// live dump, field 2 the current slot count, field 3 an unread flag. Names are
-/// best guesses from a single empty-box response.
+/// Present box summary.
 pub static USER_PRESENT_BOX_SCHEMA: Schema = Schema {
     fields: &[
         (1, field("maxSlot", ProtoType::Long, false)),
@@ -1284,8 +1277,7 @@ list_schema!(USER_GACHA_LIST_SCHEMA => USER_GACHA_ENTRY_SCHEMA);
 // User episodes
 // ============================================================================
 
-/// Provisional episode unlock schema. A live probe of the configured user
-/// returned an empty payload, so these fields await a user with episodes.
+/// Unlocked user episode row.
 pub static USER_EPISODE_SCHEMA: Schema = Schema {
     fields: &[
         (1, field("userId", ProtoType::Long, false)),
@@ -1300,10 +1292,7 @@ list_schema!(USER_EPISODE_LIST_SCHEMA => USER_EPISODE_SCHEMA);
 // User missions, login bonuses, costumes, characters
 // ============================================================================
 
-/// A mission progress row for the configured user. Field names are inferred
-/// from a live dump: field 3 is always 1 in the sampled data (likely a type or
-/// flag), field 4 is the current progress, field 5 the status string, and
-/// field 6 a constant value whose meaning is unconfirmed.
+/// Mission progress row for the configured user.
 pub static USER_MISSION_SCHEMA: Schema = Schema {
     fields: &[
         (1, field("userId", ProtoType::Long, false)),
@@ -1317,8 +1306,7 @@ pub static USER_MISSION_SCHEMA: Schema = Schema {
 
 list_schema!(USER_MISSION_LIST_SCHEMA => USER_MISSION_SCHEMA);
 
-/// A login bonus progress row for the configured user. Field 3 is the number
-/// of rewards received so far (3 or 1 in the live dump).
+/// Login bonus progress row for the configured user.
 pub static USER_LOGIN_BONUS_SCHEMA: Schema = Schema {
     fields: &[
         (1, field("userId", ProtoType::Long, false)),
@@ -1445,11 +1433,7 @@ map_entry_schema!(USER_CHARACTER_MISSION_BONUS_MAP_ENTRY_SCHEMA => Int, USER_CHA
 
 list_schema!(USER_CHARACTER_MISSION_BONUS_MAP_SCHEMA => USER_CHARACTER_MISSION_BONUS_MAP_ENTRY_SCHEMA);
 
-/// The complete suite snapshot fields used by the production user APIs.
-/// Field 22 contains enabled area items, field 54 contains per-song scores,
-/// field 400 contains character ranks, field 401 contains the three-dimensional
-/// potential levels, field 409 contains aggregate music clear counts, and field
-/// 456 contains character mission bonuses.
+/// Suite user snapshot fields used by the user APIs.
 pub static SUITE_USER_RESPONSE_SCHEMA: Schema = Schema {
     fields: &[
         (22, field("userAreaItemMap", ProtoType::Message(&USER_AREA_ITEM_MAP_SCHEMA), false)),
@@ -1488,10 +1472,7 @@ pub static SUITE_USER_RESPONSE_SCHEMA: Schema = Schema {
     ],
 };
 
-/// Selected fields from the game's full `/suite/master` snapshot. The suite
-/// payload contains many more message families; keeping this descriptor
-/// focused makes the public aggregate endpoint stable and avoids pretending
-/// that undocumented fields are complete.
+/// Subset of `/suite/master` fields exposed by the aggregate master endpoint.
 pub static SUITE_MASTER_RESPONSE_SCHEMA: Schema = Schema {
     fields: &[
         (

@@ -11,9 +11,7 @@ use axum::response::Response;
 use crate::api::SharedState;
 use crate::error::{AppError, AppResult};
 
-/// Compares two strings in time independent of their contents using a
-/// byte-wise XOR fold. String lengths still leak, which is acceptable for an
-/// API key.
+/// Compares two strings in constant time when their lengths match.
 fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
@@ -39,6 +37,6 @@ pub async fn require_api_key(State(state): State<SharedState>, request: Request,
     if provided.is_some_and(|provided| constant_time_eq(provided, expected)) {
         Ok(next.run(request).await)
     } else {
-        Err(AppError::unauthorized("invalid or missing API key"))
+        Err(AppError::Unauthorized("invalid or missing API key".into()))
     }
 }

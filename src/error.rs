@@ -5,7 +5,6 @@ use serde_json::json;
 use thiserror::Error;
 
 use crate::crypto::CryptoError;
-use crate::proto::decoder::ProtoError;
 
 /// Application-wide error type mapped to JSON HTTP responses.
 ///
@@ -29,8 +28,6 @@ pub enum AppError {
     #[error("{0}")]
     Crypto(String),
     #[error("{0}")]
-    Proto(String),
-    #[error("{0}")]
     Json(String),
     #[error("{0}")]
     Io(String),
@@ -38,29 +35,9 @@ pub enum AppError {
     Internal(String),
 }
 
-impl AppError {
-    pub fn not_found(message: impl Into<String>) -> Self {
-        AppError::NotFound(message.into())
-    }
-
-    pub fn bad_request(message: impl Into<String>) -> Self {
-        AppError::BadRequest(message.into())
-    }
-
-    pub fn unauthorized(message: impl Into<String>) -> Self {
-        AppError::Unauthorized(message.into())
-    }
-}
-
 impl From<CryptoError> for AppError {
     fn from(e: CryptoError) -> Self {
         AppError::Crypto(e.to_string())
-    }
-}
-
-impl From<ProtoError> for AppError {
-    fn from(e: ProtoError) -> Self {
-        AppError::Proto(e.to_string())
     }
 }
 
@@ -95,7 +72,6 @@ impl IntoResponse for AppError {
             AppError::Upstream(code) => (StatusCode::BAD_GATEWAY, format!("Upstream request failed (HTTP {code})")),
             AppError::UpstreamError(m) => (StatusCode::BAD_GATEWAY, m),
             AppError::Crypto(m) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Decryption error: {m}")),
-            AppError::Proto(m) => (StatusCode::BAD_GATEWAY, format!("Protobuf parse error: {m}")),
             AppError::Json(m) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Serialization error: {m}")),
             AppError::Io(m) => (StatusCode::INTERNAL_SERVER_ERROR, format!("IO error: {m}")),
             AppError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),

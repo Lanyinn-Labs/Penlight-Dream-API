@@ -6,7 +6,6 @@ mod crypto;
 mod error;
 mod proto;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use api::{routes, AppState};
@@ -21,21 +20,19 @@ fn init_tracing(level: &str) {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-fn unwrap_or_exit<T>(result: Result<T, impl std::fmt::Display>, context: &str) -> T {
-    result.unwrap_or_else(|error| {
-        eprintln!("{context} error: {error}");
-        std::process::exit(1);
-    })
-}
-
 #[tokio::main]
 async fn main() {
-    let config = unwrap_or_exit(Config::from_env(), "configuration");
+    if let Err(err) = run().await {
+        eprintln!("fatal error: {err}");
+        std::process::exit(1);
+    }
+}
 
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::from_env()?;
     init_tracing(&config.log_level);
 
-    let client = unwrap_or_exit(GarupaClient::new(&config), "client");
-
+    let client = GarupaClient::new(&config)?;
     let state = Arc::new(AppState {
         config,
         client,
@@ -43,23 +40,19 @@ async fn main() {
         coalescer: Coalescer::new(),
     });
 
-    if state.config.server.enabled() {
-        info!("JP server configured");
-    } else {
-        info!("JP server not configured");
-    }
-
-    let addr: SocketAddr = format!("{}:{}", state.config.host, state.config.port)
-        .parse()
-        .expect("invalid bind address");
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("failed to bind listener");
-    info!(%addr, "penlight-dream-api listening");
-    info!(prefix = %state.config.api_prefix, "API prefix");
+    let listener = tokio::net::TcpListener::bind((state.config.host.as_str(), state.config.port)).await?;
+    let addr = listener.local_addr()?;
+    info!(
+        %addr,
+        prefix = %state.config.api_prefix,
+        jp_enabled = state.config.server.enabled(),
+        "penlight-dream-api listening"
+    );
 
     axum::serve(listener, routes::build(state))
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("server error");
+        .await?;
+    Ok(())
 }
 
 async fn shutdown_signal() {
