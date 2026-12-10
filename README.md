@@ -1,6 +1,6 @@
 # Penlight-Dream-API
 
-**Penlight-Dream-API** 是一个 BanG Dream! Girls Band Party! 非官方第三方 API 服务器，用 Rust 实现。
+**Penlight-Dream-API** 是一个 BanG Dream! Girls Band Party! 非官方 API 服务器，用 Rust 实现。
 
 ## 快速开始
 
@@ -31,7 +31,7 @@ docker run --rm -p 8080:8080 --env-file .env penlight-dream-api
 docker run --rm -p 8080:8080 --env-file .env ghcr.io/lanyinn-labs/penlight-dream-api:latest
 ```
 
-容器内必须把 `HOST` 设为 `0.0.0.0` 才能被宿主机访问。compose 已自动覆盖该值；用 `docker run` 时若 `.env` 里是 `HOST=127.0.0.1`，请改为 `0.0.0.0` 或用 `-e HOST=0.0.0.0` 覆盖。
+容器内需设置 `HOST=0.0.0.0`（compose 已自动覆盖；`docker run` 时若 `.env` 中为 `127.0.0.1`，需改为 `0.0.0.0` 或传 `-e HOST=0.0.0.0`）。
 
 启动后可验证健康检查：
 
@@ -45,7 +45,7 @@ curl http://127.0.0.1:8080/health
 
 ## 免责声明
 
-本项目仅供学习与研究，与 Craft Egg / Bushiroad 无关。请勿滥用官方 API，注意请求频率；爬取数据仅供个人研究使用。
+本项目仅供学习与研究，与 Craft Egg / Bushiroad 无关。
 
 ## License
 

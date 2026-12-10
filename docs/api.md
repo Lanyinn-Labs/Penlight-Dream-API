@@ -11,14 +11,14 @@ curl -H "X-API-Key: your-secret-key" http://127.0.0.1:8080/api/jp/monthly-rankin
 curl -H "Authorization: Bearer your-secret-key" http://127.0.0.1:8080/api/jp/monthly-ranking
 ```
 
-`API_KEY` 留空则鉴权关闭，任何人都可访问。
+`API_KEY` 留空则关闭鉴权。
 
 ## 服务器作用域
 
 游戏数据路由挂在 `/api/{server}/...` 下。当前仅配置日服，`{server}` 只接受 `jp`，其它值返回 `400`：
 
 ```bash
-curl http://127.0.0.1:8080/api/jp/music
+curl http://127.0.0.1:8080/api/en/music
 # 400: {"result":"failed","status":400,"message":"unsupported server \"en\", only \"jp\" is configured"}
 ```
 
@@ -57,7 +57,19 @@ curl http://127.0.0.1:8080/api/jp/music
 
 ### 主数据
 
-以下 Map 主数据也支持在列表路径后追加 `/{id}` 获取单个对象：`multi-live-difficulties`、`weekly-multi-live-difficulties`、`area-items`、`area-item-spawns`、`bonds`、`bond-effects`、`action-sets`、`music-shops`、`degrees`。标识字段分别为 `id`、`id`、`areaItemId`、`spawnPoint`、`bondsId`、`bondsEffectId`、`actionSetId`、`musicShopId`、`degreeId`。例如 `GET /api/jp/area-items/1`。`area-item-spawns` 的 ID 为字符串摆放点标识，其余 ID 必须为正整数；无效整数返回 `400`，不存在返回 `404`。详情与列表共享缓存和解码结果，不访问额外的上游详情路径。
+以下 Map 主数据支持追加 `/{id}` 获取单个对象（详情与列表共享缓存，例如 `GET /api/jp/area-items/1`）。除 `area-item-spawns` 使用字符串标识外，其余 ID 须为正整数；无效整数返回 `400`，不存在返回 `404`：
+
+| 路径 | 标识字段 |
+| --- | --- |
+| `multi-live-difficulties` | `id` |
+| `weekly-multi-live-difficulties` | `id` |
+| `area-items` | `areaItemId` |
+| `area-item-spawns` | `spawnPoint`（字符串） |
+| `bonds` | `bondsId` |
+| `bond-effects` | `bondsEffectId` |
+| `action-sets` | `actionSetId` |
+| `music-shops` | `musicShopId` |
+| `degrees` | `degreeId` |
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -108,15 +120,10 @@ curl http://127.0.0.1:8080/api/jp/music
 | GET | `/api/{server}/cards/{card_id}/episodes` | 单张卡的剧情元数据、属性加成及奖励，返回 `{"entries": [...]}` |
 | GET | `/api/{server}/cards/{card_id}/training` | 单张卡的特训等级、属性加成及奖励，返回对象 |
 
-卡不存在时返回 `404`；卡存在但
-缺少等级或剧情记录时返回 `{"entries": []}`，缺少特训数据时返回 `404`。
-乐队没有匹配成员时返回空列表。上述 ID 必须大于 0，否则返回 `400`。
-剧情接口提供元数据，不包含剧情脚本。
+卡不存在时返回 `404`；卡存在但缺少等级或剧情记录时返回 `{"entries": []}`，缺少特训数据时返回 `404`。
+乐队没有匹配成员时返回空列表。上述 ID 必须大于 0，否则返回 `400`。剧情接口仅返回元数据（不含剧情脚本）。
 
-map 型主数据接口统一返回 `{"entries": [...]}`，并把游戏内部的 map key
-补到对象的 `areaItemId`、`bondsId`、`bondsEffectId`、`actionSetId`、`musicShopId`、
-`degreeId` 或 `spawnPoint` 字段。`master-suite` 返回同一批数据的分组对象；它只保留当前
-已确认的高价值字段，未知的游戏内部字段不会透传。
+map 型主数据接口统一返回 `{"entries": [...]}`，并将内部 map key 补充到对应 ID 字段（如 `areaItemId`、`spawnPoint` 等）。`master-suite` 返回同一批数据的分组对象，仅包含已定义的结构化字段。
 
 #### 规范化技能
 
@@ -149,9 +156,8 @@ map 型主数据接口统一返回 `{"entries": [...]}`，并把游戏内部的 
 - `entries` 按 `skillId` 升序排列，`levels` 按 `skillLevel` 升序排列。
 - `simpleDescription.jp` 来源于最高等级的非空 `skillName`；某等级的说明保留在该等级的 `description.jp`。
 - `duration` 映射自游戏技能主数据的浮点字段 `effectValue`；字段缺失时为 `null`。
-- 当前只连接日服，因此本地化对象暂时只有 `jp`。以后增加其他服务器时无需改变字段类型。
-- `skillType` 是当前上游唯一可靠的结构化效果类型。接口不会根据描述文本猜测
-  Bestdori 风格的 `activationEffect`、发动条件或 `onceEffect`。
+- 当前仅接入日服，本地化对象仅含 `jp` 键。
+- `skillType` 直接取自上游结构化效果类型，不解析描述文本生成 Bestdori 风格的效果字段。
 
 ### 用户数据
 
@@ -181,13 +187,9 @@ map 型主数据接口统一返回 `{"entries": [...]}`，并把游戏内部的 
 | GET | `/api/{server}/user/area-statuses` | 用户区域状态记录 |
 | GET | `/api/{server}/user/character-affinity` | 用户角色亲密度记录 |
 
-`user/areas` 的每个区域道具现在包含 `areaItemId`、`status`、`areaItemCategory` 和 `level`。
-`user/characters` 的每条角色记录现在包含 `characterId`、`rank`、`exp`、`addExp`、`nextExp`、
-`totalExp`、`releasedPotentialLevel`，以及三维 `potentialLevel`（`performanceLevel`、
-`techniqueLevel`、`visualLevel`）。存在角色任务加成时，还会返回 `characterMissionBonus` 数组，
-其中每项包含 `characterId`、`characterBonusType`、`performance`、`technique` 和 `visual`。
-`user/character-mission-bonuses` 返回同样的明细数组，数据来自官方 Suite 用户快照的
-`userCharacterMissionBonusMap` 字段。
+`user/areas` 的每项包含 `areaItemId`、`status`、`areaItemCategory` 和 `level`。
+`user/characters` 的每条记录包含 `characterId`、`rank`、`exp`、`addExp`、`nextExp`、`totalExp`、`releasedPotentialLevel` 及 `potentialLevel`（`performanceLevel`、`techniqueLevel`、`visualLevel`）；存在角色任务加成时附带 `characterMissionBonus` 数组（每项含 `characterId`、`characterBonusType`、`performance`、`technique`、`visual`）。
+`user/character-mission-bonuses` 返回来自 `userCharacterMissionBonusMap` 的同类明细数组。
 
 #### 歌曲成绩与 FC/AP
 
@@ -230,4 +232,4 @@ curl 'http://127.0.0.1:8080/api/jp/user/music/1/status?difficulty=expert'
 | GET | `/api/{server}/cache` | 缓存条目数 |
 | DELETE | `/api/{server}/cache` | 清空缓存 |
 
-主数据默认缓存 1 小时，用户数据默认 5 分钟，排名默认 30 秒，可在 `.env` 中通过 `GARUPA_CACHE_TTL_MASTER`、`GARUPA_CACHE_TTL_USER`、`GARUPA_CACHE_TTL_RANKING` 调整。缓存未命中的并发请求会合并为一次上游调用，避免突刺打爆官方 API。
+主数据默认缓存 1 小时，用户数据默认 5 分钟，排名默认 30 秒，可通过 `.env` 中的 `GARUPA_CACHE_TTL_MASTER`、`GARUPA_CACHE_TTL_USER`、`GARUPA_CACHE_TTL_RANKING` 调整。并发缓存未命中会合并为单次上游请求。
