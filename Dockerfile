@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked \
     && cp target/release/penlight-dream-api /penlight-dream-api
 
-FROM alpine:3.21
+FROM alpine:3.25
 RUN adduser -D -H -u 10001 penlight
 COPY --from=builder /penlight-dream-api /usr/local/bin/penlight-dream-api
 USER penlight
